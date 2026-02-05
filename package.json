@@ -1,0 +1,31 @@
+{
+  "name": "lightning-cast-proxy",
+  "version": "1.0.0",
+  "description": "Proxy service para Lightning Cast INPE - SOS Chuva",
+  "main": "proxy-service.js",
+  "scripts": {
+    "start": "node proxy-service.js",
+    "dev": "nodemon proxy-service.js",
+    "test": "node test-proxy.js"
+  },
+  "keywords": [
+    "lightning",
+    "weather",
+    "inpe",
+    "proxy"
+  ],
+  "author": "SOS Chuva Team",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.18.2",
+    "axios": "^1.6.0",
+    "cors": "^2.8.5",
+    "compression": "^1.7.4"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
