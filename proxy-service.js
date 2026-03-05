@@ -7,7 +7,7 @@
 SOLUÇÃO: API intermediária que baixa do INPE, descompacta e serve ao app
 - Download do arquivo .gz comprimido
 - Descompressão automática via zlib
-- Cache de 10 minutos
+- Cache de 5 minutos
 - Retry automático
 - Compressão gzip na resposta
 - CORS habilitado
@@ -20,8 +20,6 @@ const cors = require('cors');
 const compression = require('compression');
 const zlib = require('zlib');
 const http = require('http');
-const fs = require('fs');
-const path = require('path');
 const { promisify } = require('util');
 
 const gunzip = promisify(zlib.gunzip);
@@ -31,19 +29,9 @@ const PORT = process.env.PORT || 4000;
 
 // Configurações
 const INPE_URL = 'http://s0.cptec.inpe.br/nowcasting/NC/PREV/LC_BR/json/fcst/last_forecast.gz';
-const CACHE_DURATION = 3 * 60 * 1000; // 3 minutos em ms
+const CACHE_DURATION = 5 * 60 * 1000; // 3 minutos em ms
 const MAX_RETRIES = 5;
 const RETRY_DELAY = 2000; // 2 segundos
-
-// Diretório e arquivo de disco
-const DATA_DIR = path.join(__dirname, 'data');
-const GZ_FILE_PATH = path.join(DATA_DIR, 'last_forecast.gz');
-
-// Garante que o diretório data/ existe ao iniciar
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  console.log(`[init] 📁 Diretório criado: ${DATA_DIR}`);
-}
 
 // Cache em memória
 let cachedData = null;
@@ -65,30 +53,23 @@ app.use(compression()); // Compressão gzip na resposta
 app.use(express.json());
 
 // ═══════════════════════════════════════════════════════════════════
-// FUNÇÃO AUXILIAR: Download do .gz direto para disco (stream → arquivo)
+// FUNÇÃO AUXILIAR: Download robusto via http nativo (sem Axios)
 // ═══════════════════════════════════════════════════════════════════
 
 /**
- * Baixa o .gz do INPE e salva em data/last_forecast.gz via stream.
+ * Faz download do .gz do INPE usando http nativo do Node.js.
  *
- * Vantagens do stream para disco vs buffer em memória:
- * - Não acumula o arquivo inteiro na heap do Node durante o download
- * - O .gz persiste em disco — funciona como cache entre reinicializações
- * - Em caso de abort parcial, o arquivo temporário é descartado (write atômico)
- *
- * Por que http nativo e não Axios?
+ * Por que não Axios?
  * O servidor s0.cptec.inpe.br fecha conexões keep-alive em ~1.5MB.
- * O Axios interpreta esse fechamento TCP como "stream aborted" mesmo com todos
- * os bytes já recebidos. Com http nativo + Connection: close, cada requisição
- * usa uma conexão TCP dedicada e descartável — o servidor fecha normalmente
- * após transferir tudo, e o Node trata como 'end' limpo do stream.
+ * O Axios interpreta esse fechamento TCP como "stream aborted" e lança erro,
+ * mesmo quando todos os bytes já foram recebidos. Com http nativo +
+ * Connection: close, cada requisição usa uma conexão TCP dedicada e
+ * descartável — o servidor fecha normalmente após transferir tudo,
+ * e o Node trata como 'end' limpo do stream.
  */
-function downloadGzToFile(url, destPath) {
+function downloadGzBuffer(url) {
   return new Promise((resolve, reject) => {
     const parsedUrl = new URL(url);
-
-    // Arquivo temporário — só substitui o destino após download completo
-    const tmpPath = destPath + '.tmp';
 
     const options = {
       hostname: parsedUrl.hostname,
@@ -104,15 +85,9 @@ function downloadGzToFile(url, destPath) {
       timeout: 90000,
     };
 
-    const fileStream = fs.createWriteStream(tmpPath);
-    let bytesReceived = 0;
-    let lastLogMB = 0;
-
     const req = http.request(options, (res) => {
       if (res.statusCode !== 200) {
-        res.resume();
-        fileStream.destroy();
-        fs.unlink(tmpPath, () => {});
+        res.resume(); // drena a resposta para liberar memória
         return reject(new Error(`HTTP ${res.statusCode}: ${res.statusMessage}`));
       }
 
@@ -121,62 +96,50 @@ function downloadGzToFile(url, destPath) {
         console.log(`${getTimestamp()} 📦 Tamanho esperado: ${(contentLength / 1024 / 1024).toFixed(2)} MB`);
       }
 
+      const chunks = [];
+      let bytesReceived = 0;
+      let lastLogHalf = 0;
+
       res.on('data', (chunk) => {
+        chunks.push(chunk);
         bytesReceived += chunk.length;
 
         // Log de progresso a cada 512KB
         const currentHalf = Math.floor(bytesReceived / (512 * 1024));
-        if (currentHalf > lastLogMB) {
-          lastLogMB = currentHalf;
+        if (currentHalf > lastLogHalf) {
+          lastLogHalf = currentHalf;
           console.log(`${getTimestamp()} ⬇️  Recebido: ${(bytesReceived / 1024 / 1024).toFixed(1)} MB`);
         }
       });
 
-      // Pipe direto para o arquivo — sem acumular na memória
-      res.pipe(fileStream);
+      res.on('end', () => {
+        const buffer = Buffer.concat(chunks);
+        console.log(`${getTimestamp()} ✅ Download completo: ${(buffer.length / 1024 / 1024).toFixed(2)} MB`);
 
-      fileStream.on('finish', () => {
-        // Valida magic bytes antes de promover o tmp para o arquivo final
-        const fd = fs.openSync(tmpPath, 'r');
-        const magicBuf = Buffer.alloc(2);
-        fs.readSync(fd, magicBuf, 0, 2, 0);
-        fs.closeSync(fd);
-
-        if (magicBuf[0] !== 0x1f || magicBuf[1] !== 0x8b) {
-          fs.unlink(tmpPath, () => {});
+        // Valida magic bytes do gzip (0x1F 0x8B)
+        if (buffer.length < 2 || buffer[0] !== 0x1f || buffer[1] !== 0x8b) {
           return reject(new Error(
-            `Arquivo salvo não é um .gz válido ` +
-            `(magic bytes: 0x${magicBuf[0].toString(16).padStart(2,'0')} ` +
-            `0x${magicBuf[1].toString(16).padStart(2,'0')}). ` +
+            `Arquivo não é um .gz válido ` +
+            `(magic bytes: 0x${(buffer[0] || 0).toString(16).padStart(2, '0')} ` +
+            `0x${(buffer[1] || 0).toString(16).padStart(2, '0')}). ` +
             `Possível página de erro HTML do servidor.`
           ));
         }
 
-        // Substitui atomicamente o arquivo anterior pelo novo
-        fs.rename(tmpPath, destPath, (err) => {
-          if (err) return reject(new Error(`Erro ao mover arquivo: ${err.message}`));
-          console.log(`${getTimestamp()} 💾 Arquivo salvo em disco: ${destPath}`);
-          console.log(`${getTimestamp()} ✅ Download completo: ${(bytesReceived / 1024 / 1024).toFixed(2)} MB`);
-          resolve(destPath);
-        });
+        resolve(buffer);
       });
 
-      fileStream.on('error', (err) => {
-        fs.unlink(tmpPath, () => {});
-        reject(new Error(`Erro ao gravar arquivo: ${err.message}`));
+      res.on('error', (err) => {
+        reject(new Error(`Erro no stream de resposta: ${err.message}`));
       });
     });
 
     req.on('error', (err) => {
-      fileStream.destroy();
-      fs.unlink(tmpPath, () => {});
       reject(new Error(`Erro de conexão TCP: ${err.message}`));
     });
 
     req.on('timeout', () => {
       req.destroy();
-      fileStream.destroy();
-      fs.unlink(tmpPath, () => {});
       reject(new Error('Timeout de 90s excedido'));
     });
 
@@ -185,29 +148,26 @@ function downloadGzToFile(url, destPath) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// FUNÇÃO PRINCIPAL: Baixa para disco, descompacta e parseia
+// FUNÇÃO PRINCIPAL: Baixa e descompacta do INPE com retry robusto
 // ═══════════════════════════════════════════════════════════════════
 async function fetchFromINPE(attempt = 1) {
   try {
     console.log(`${getTimestamp()} 📡 [Tentativa ${attempt}/${MAX_RETRIES}] Baixando .gz do INPE...`);
 
-    // 1. Download → data/last_forecast.gz
-    await downloadGzToFile(INPE_URL, GZ_FILE_PATH);
-
-    // 2. Lê o arquivo do disco
-    const compressedBuffer = fs.readFileSync(GZ_FILE_PATH);
+    const compressedBuffer = await downloadGzBuffer(INPE_URL);
     const compressedSize = compressedBuffer.length;
-    console.log(`${getTimestamp()} 📂 Lido do disco: ${(compressedSize / 1024 / 1024).toFixed(2)} MB`);
+    console.log(`${getTimestamp()} 📦 Arquivo .gz: ${(compressedSize / 1024).toFixed(1)} KB`);
 
-    // 3. Descompacta via zlib
+    // Descompacta o buffer gzip usando zlib nativo
     console.log(`${getTimestamp()} 🔓 Descompactando arquivo .gz...`);
     const decompressedBuffer = await gunzip(compressedBuffer);
-    const decompressedSize = decompressedBuffer.length;
-    console.log(`${getTimestamp()} 📦 Descompactado: ${(decompressedSize / 1024).toFixed(1)} KB (razão: ${(decompressedSize / compressedSize).toFixed(1)}x)`);
 
-    // 4. Parse do JSON
+    const decompressedSize = decompressedBuffer.length;
+    console.log(`${getTimestamp()} 📂 Descompactado: ${(decompressedSize / 1024).toFixed(1)} KB (razão: ${(decompressedSize / compressedSize).toFixed(1)}x)`);
+
+    // Converte buffer para string e faz parse do JSON
     const parsedData = JSON.parse(decompressedBuffer.toString('utf-8'));
-    console.log(`${getTimestamp()} ✅ Dados processados com sucesso!`);
+    console.log(`${getTimestamp()} ✅ Dados carregados e descompactados com sucesso!`);
 
     return parsedData;
 
@@ -228,38 +188,6 @@ async function fetchFromINPE(attempt = 1) {
     }
 
     throw error;
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// FUNÇÃO AUXILIAR: Tenta reaproveitar o .gz em disco (entre restarts)
-// ═══════════════════════════════════════════════════════════════════
-
-/**
- * Se data/last_forecast.gz existir e for mais recente que CACHE_DURATION,
- * lê e parseia sem baixar novamente — útil após reinicialização do servidor.
- */
-async function tryLoadFromDisk() {
-  if (!fs.existsSync(GZ_FILE_PATH)) return null;
-
-  const stat = fs.statSync(GZ_FILE_PATH);
-  const fileAgeMs = Date.now() - stat.mtimeMs;
-
-  if (fileAgeMs > CACHE_DURATION) {
-    console.log(`${getTimestamp()} 🗑️  Arquivo em disco expirado (${Math.floor(fileAgeMs / 1000)}s atrás) — será substituído`);
-    return null;
-  }
-
-  try {
-    console.log(`${getTimestamp()} 💾 Reutilizando .gz do disco (${Math.floor(fileAgeMs / 1000)}s atrás): ${GZ_FILE_PATH}`);
-    const compressedBuffer = fs.readFileSync(GZ_FILE_PATH);
-    const decompressedBuffer = await gunzip(compressedBuffer);
-    const parsedData = JSON.parse(decompressedBuffer.toString('utf-8'));
-    console.log(`${getTimestamp()} ✅ Dados carregados do disco com sucesso!`);
-    return { data: parsedData, timestamp: stat.mtimeMs };
-  } catch (err) {
-    console.warn(`${getTimestamp()} ⚠️ Falha ao ler .gz do disco: ${err.message} — baixando novamente`);
-    return null;
   }
 }
 
@@ -344,25 +272,12 @@ app.get('/health', (req, res) => {
   const hasCache = cachedData !== null;
   const cacheAge = cacheTimestamp ? Math.floor((Date.now() - cacheTimestamp) / 1000) : null;
 
-  // Info do arquivo em disco
-  let diskFile = null;
-  if (fs.existsSync(GZ_FILE_PATH)) {
-    const stat = fs.statSync(GZ_FILE_PATH);
-    diskFile = {
-      path: GZ_FILE_PATH,
-      sizeKB: (stat.size / 1024).toFixed(1),
-      ageSeconds: Math.floor((Date.now() - stat.mtimeMs) / 1000),
-      lastModified: stat.mtime.toISOString(),
-    };
-  }
-
   res.json({
     status: 'ok',
     service: 'lightning-cast-proxy',
     source: 'INPE .gz (descompactado)',
     hasCache: hasCache,
     cacheAge: cacheAge,
-    diskFile: diskFile,
     timestamp: new Date().toISOString(),
   });
 });
@@ -390,21 +305,12 @@ app.get('/', (req, res) => {
 (async () => {
   try {
     console.log(`${getTimestamp()} 🚀 Iniciando servidor...`);
-    console.log(`${getTimestamp()} 📁 Diretório de dados: ${DATA_DIR}`);
+    console.log(`${getTimestamp()} 📥 Carregando cache inicial (download + descompressão)...`);
 
-    // Tenta reaproveitar .gz existente no disco antes de baixar
-    const diskResult = await tryLoadFromDisk();
+    cachedData = await fetchFromINPE();
+    cacheTimestamp = Date.now();
 
-    if (diskResult) {
-      cachedData = diskResult.data;
-      cacheTimestamp = diskResult.timestamp;
-      console.log(`${getTimestamp()} ✅ Cache inicial carregado do disco!`);
-    } else {
-      console.log(`${getTimestamp()} 📥 Carregando cache inicial (download → disco → descompressão)...`);
-      cachedData = await fetchFromINPE();
-      cacheTimestamp = Date.now();
-      console.log(`${getTimestamp()} ✅ Cache inicial carregado e salvo em disco!`);
-    }
+    console.log(`${getTimestamp()} ✅ Cache inicial carregado e descompactado!`);
   } catch (error) {
     console.warn(`${getTimestamp()} ⚠️ Falha ao carregar cache inicial:`, error.message);
     console.warn(`${getTimestamp()} ℹ️ Servidor continuará sem cache inicial`);
