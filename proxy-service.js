@@ -7,6 +7,7 @@
 SOLUÇÃO: API intermediária que baixa do INPE, descompacta e serve ao app
 - Download do arquivo .gz comprimido
 - Descompressão automática via zlib
+- Suporte a redirects HTTP (301/302/307/308)
 - Cache de 5 minutos
 - Retry automático
 - Compressão gzip na resposta
@@ -20,6 +21,7 @@ const cors = require('cors');
 const compression = require('compression');
 const zlib = require('zlib');
 const http = require('http');
+const https = require('https');
 const { promisify } = require('util');
 
 const gunzip = promisify(zlib.gunzip);
@@ -29,7 +31,7 @@ const PORT = process.env.PORT || 4000;
 
 // Configurações
 const INPE_URL = 'http://s0.cptec.inpe.br/nowcasting/NC/PREV/LC_BR/json/fcst/last_forecast.gz';
-const CACHE_DURATION = 5 * 60 * 1000; // 3 minutos em ms
+const CACHE_DURATION = 5 * 60 * 1000; // 5 minutos em ms
 const MAX_RETRIES = 5;
 const RETRY_DELAY = 2000; // 2 segundos
 
@@ -57,7 +59,7 @@ app.use(express.json());
 // ═══════════════════════════════════════════════════════════════════
 
 /**
- * Faz download do .gz do INPE usando http nativo do Node.js.
+ * Faz download do .gz do INPE usando http/https nativo do Node.js.
  *
  * Por que não Axios?
  * O servidor s0.cptec.inpe.br fecha conexões keep-alive em ~1.5MB.
@@ -66,10 +68,22 @@ app.use(express.json());
  * Connection: close, cada requisição usa uma conexão TCP dedicada e
  * descartável — o servidor fecha normalmente após transferir tudo,
  * e o Node trata como 'end' limpo do stream.
+ *
+ * Suporte a redirects (301/302/307/308):
+ * O módulo http nativo não segue redirects automaticamente.
+ * Esta função relança a requisição para a URL do header Location
+ * com até 5 níveis de redirect antes de rejeitar.
  */
-function downloadGzBuffer(url) {
+function downloadGzBuffer(url, redirectCount = 0) {
   return new Promise((resolve, reject) => {
+    if (redirectCount > 5) {
+      return reject(new Error('Muitos redirects (>5). Abortando.'));
+    }
+
     const parsedUrl = new URL(url);
+
+    // ✅ Escolhe http ou https conforme o protocolo da URL do redirect
+    const transport = parsedUrl.protocol === 'https:' ? https : http;
 
     const options = {
       hostname: parsedUrl.hostname,
@@ -85,7 +99,22 @@ function downloadGzBuffer(url) {
       timeout: 90000,
     };
 
-    const req = http.request(options, (res) => {
+    const req = transport.request(options, (res) => {
+      // ✅ Segue redirects (301, 302, 307, 308)
+      if ([301, 302, 307, 308].includes(res.statusCode)) {
+        const location = res.headers['location'];
+        if (!location) {
+          return reject(new Error(`Redirect sem header Location (HTTP ${res.statusCode})`));
+        }
+        res.resume(); // drena a resposta para liberar memória
+        // Resolve URL relativa caso necessário
+        const nextUrl = location.startsWith('http')
+          ? location
+          : new URL(location, url).toString();
+        console.log(`${getTimestamp()} 🔀 Redirect ${res.statusCode} → ${nextUrl}`);
+        return resolve(downloadGzBuffer(nextUrl, redirectCount + 1));
+      }
+
       if (res.statusCode !== 200) {
         res.resume(); // drena a resposta para liberar memória
         return reject(new Error(`HTTP ${res.statusCode}: ${res.statusMessage}`));
@@ -288,7 +317,7 @@ app.get('/health', (req, res) => {
 app.get('/', (req, res) => {
   res.json({
     service: 'Lightning Cast Proxy',
-    version: '2.0.0',
+    version: '2.1.0',
     endpoints: {
       lightningCast: '/api/lightning-cast',
       health: '/health',
